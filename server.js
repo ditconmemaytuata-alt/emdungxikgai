@@ -1,31 +1,50 @@
-const http = require("http");
-const fs = require("fs");
-const path = require("path");
-const ROOT = __dirname;
-const TYPES = {
-  ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css",
-  ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
-  ".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".m4a": "audio/mp4", ".svg": "image/svg+xml",
+// Máy chủ chạy trên Railway (hoặc máy tính: node server.mjs rồi mở http://localhost:3000)
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+// Trên Railway phải gắn Volume, nếu không ảnh sẽ mất mỗi lần deploy lại
+const volume = process.env.RAILWAY_VOLUME_MOUNT_PATH;
+const onRailway = !!process.env.RAILWAY_ENVIRONMENT;
+const dir = volume || path.join(here, "data");
+if (onRailway && !volume) console.warn("CẢNH BÁO: chưa gắn Volume, ảnh và cài đặt sẽ mất khi deploy lại!");
+fs.mkdirSync(dir, { recursive: true });
+const src = fs.readFileSync(path.join(here, "worker.js"), "utf8");
+const app = (await import("data:text/javascript;base64," + Buffer.from(src).toString("base64"))).default;
+
+// Kho lưu dữ liệu trên ổ đĩa
+const f = k => path.join(dir, Buffer.from(k).toString("base64url"));
+const meta = k => { try { return JSON.parse(fs.readFileSync(f(k) + ".json", "utf8")); } catch { return null; } };
+const read = (k, type) => {
+  const m = meta(k);
+  if (!m || (m.exp && m.exp < Date.now())) return null;
+  const b = fs.readFileSync(f(k));
+  return type === "arrayBuffer" ? b.buffer.slice(b.byteOffset, b.byteOffset + b.length) : type === "json" ? JSON.parse(b) : b.toString();
 };
-http.createServer((req, res) => {
-  let p = decodeURIComponent(req.url.split("?")[0]);
-  if (p === "/") p = "/index.html";
-  const file = path.normalize(path.join(ROOT, p));
-  const name = path.basename(file);
-  if (!file.startsWith(ROOT) || ["server.js","package.json","package-lock.json"].includes(name) || name.startsWith(".")) { res.writeHead(404); return res.end("Not found"); }
-  fs.stat(file, (err, st) => {
-    if (err || !st.isFile()) { res.writeHead(404); return res.end("Not found"); }
-    const range = req.headers.range;
-    const type = TYPES[path.extname(file).toLowerCase()] || "application/octet-stream";
-    if (range) {
-      const [s, e] = range.replace("bytes=", "").split("-");
-      const start = parseInt(s, 10), end = e ? parseInt(e, 10) : st.size - 1;
-      res.writeHead(206, { "Content-Type": type, "Accept-Ranges": "bytes",
-        "Content-Range": `bytes ${start}-${end}/${st.size}`, "Content-Length": end - start + 1 });
-      return fs.createReadStream(file, { start, end }).pipe(res);
-    }
-    res.writeHead(200, { "Content-Type": type, "Content-Length": st.size, "Accept-Ranges": "bytes",
-      "Cache-Control": "public, max-age=3600" });
-    fs.createReadStream(file).pipe(res);
-  });
-}).listen(process.env.PORT || 3000, () => console.log("Running on", process.env.PORT || 3000));
+const DATA = {
+  get: async (k, type) => read(k, type),
+  getWithMetadata: async (k, type) => ({ value: read(k, type), metadata: meta(k)?.metadata }),
+  put: async (k, v, o = {}) => {
+    fs.writeFileSync(f(k), typeof v === "string" ? v : Buffer.from(v));
+    fs.writeFileSync(f(k) + ".json", JSON.stringify({ metadata: o.metadata, exp: o.expirationTtl ? Date.now() + o.expirationTtl * 1000 : 0 }));
+  },
+  delete: async k => { for (const x of [f(k), f(k) + ".json"]) fs.rmSync(x, { force: true }); },
+  list: async ({ prefix }) => ({ keys: fs.readdirSync(dir).filter(n => !n.endsWith(".json")).map(n => Buffer.from(n, "base64url").toString()).filter(k => k.startsWith(prefix) && meta(k)).map(name => ({ name, metadata: meta(name).metadata })) }),
+};
+
+http.createServer(async (req, res) => {
+  try {
+    const chunks = []; let size = 0;
+    for await (const c of req) { size += c.length; if (size > 11e6) return res.writeHead(413).end(); chunks.push(c); }
+    const headers = new Headers(req.headers);
+    // Railway đặt IP thật của người vào trong X-Real-IP
+    const ip = (onRailway && req.headers["x-real-ip"]) || req.socket.remoteAddress;
+    headers.set("cf-connecting-ip", ip.replace("::ffff:", ""));
+    const proto = onRailway ? "https" : "http";
+    const r = await app.fetch(new Request(`${proto}://${req.headers.host}${req.url}`, { method: req.method, headers, body: chunks.length ? Buffer.concat(chunks) : undefined }), { DATA });
+    res.writeHead(r.status, Object.fromEntries(r.headers));
+    res.end(Buffer.from(await r.arrayBuffer()));
+  } catch (e) { console.error(e); res.writeHead(500).end(); }
+}).listen(process.env.PORT || 3000, () => console.log("Đang chạy ở cổng " + (process.env.PORT || 3000) + ", dữ liệu lưu tại " + dir));
