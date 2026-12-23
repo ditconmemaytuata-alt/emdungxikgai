@@ -1,7 +1,6 @@
 {
-  "name": "love-heart",
-  "version": "1.0.0",
+  "name": "web-tinh-yeu",
   "private": true,
-  "scripts": { "start": "node server.js" },
-  "engines": { "node": ">=18" }
+  "scripts": { "start": "node server.mjs" },
+  "engines": { "node": ">=20" }
 }
